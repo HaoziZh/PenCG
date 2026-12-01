@@ -96,7 +96,11 @@ emit #2: {"t":"error","msg":"video sink frozen","code":-7}
 
 ## 五、待办
 
-1. 音频链路复测：包已经在流（`aPkts>1200`），确认能否听见声音
+1. **音频（未解决）**：包在流（`aPkts>1200`），但无声。两条线索：
+   `#2 audio snapshot: Playback Path=? amp(card1#54)=?` —— 本机 mixer 控件名与 X6 Pro 不同
+   （`card0=rk817-codec` / `card1=aw883xx` 智能功放）；`fdsink` 写 aplay 管道报
+   `Could not write to resource` 后 aplay 以 EOF 退出。ALSA 本体是通的（手工
+   `aplay -t raw -f S16_LE -r 48000 -c 2 -` 返回 0）
 2. 旋转：`videoflip`（CPU 全帧旋转）实测 720p 30fps 扛得住，先保留；
    硬件路径（kmssink `plane-properties` / librga）暂未打通：`plane-properties` 设 `rotation` 会报
    `could not set property`

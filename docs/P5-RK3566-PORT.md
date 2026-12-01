@@ -10,7 +10,7 @@
 | GStreamer | 1.22 | **1.14.4** |
 | rockchip 插件 | 新版 | **1.10.0**（`mppvideodec` 一个属性都没有） |
 | kmssink 属性 | 有 `force-aspect-ratio` | **没有**（1.14 版），有 `plane-id` / `can-scale` / `restore-crtc` / `render-rectangle` |
-| 视频平面 | `plane-id=76` | **96**（kmssink 自动选中：connector 173 / crtc 65 / plane 96，RK3566 VOP2 的 `Cluster0-win0`） |
+| 视频平面 | `plane-id=76` | **66**（kmssink 自动选中 96，但 96 在本机固件上扫不出去，见第三节） |
 | 全部平面 | — | 51 / 66 / 81 / 96 / 110 / 124 / 138 / 152 |
 | 旋转 | `mppvideodec rotation=270`（VPU 内转） | 插件无 rotation → 需要 `videoflip method=3` 或平面旋转 |
 
@@ -48,41 +48,57 @@
 整个 App 生命周期内都不再重试。改完 `.so` 必须**让框架进程重启**（`kill -9 $(pidof miniapp)`，
 supervisor 会在十几秒内拉起），只按 home 键只是 `onHide`，不会重新 dlopen。
 
-## 三、改完之后的现场（2026-12-01 实测）
+## 三、`plane-id=96` 是陷阱：能挂上 ≠ 能显示
 
-链路全部打通：ICE（STUN 打洞 + consent）→ DTLS 1.2 → SRTP → RTP 组帧 → `mppvideodec`
-→ `videoflip` → `kmssink plane-id=96`，出画 **295 帧**（≈10 秒）。
-
-然后：
+kmssink 不带 `plane-id` 时自动选中 96（`Cluster0-win0`，connector 173 / crtc 65），
+DRM state 里看起来一切正常（`NV12 720x1280 / crtc-pos 266x472+107+244`），
+解码器 30fps 稳定出帧、`shown` 也一直涨，**但屏幕全黑**，同时 dmesg 刷：
 
 ```
-#2 decoder stalled 1014 ms (pushed=515 parsed=515 vdecin=515 decoded=295 shown=295, queue=0)
-   -> READY reset to re-instantiate decoder (recovery 2/3)
-#2 video sink stalled 2532 ms (...) -> request IDR (PLI)
+rockchip-vop2 fe040000.vop: [drm:vop2_isr] *ERROR* POST_BUF_EMPTY irq err at vp0
+```
+
+纯色 `videotestsrc` 逐平面实测（看屏幕 + 数 `POST_BUF_EMPTY` 增量）：
+
+| plane-id | 名字 | 结果 |
+|---|---|---|
+| 96 | `Cluster0-win0` | 全黑 |
+| 66 | `Smart0-win0` | **正常** |
+| 152 | `Smart1-win0` | 无报错 |
+| 51 | `Esmart0-win0` | 起流即 Internal data stream error |
+
+⇒ 改用 `plane-id=66` 后画面正常。
+
+## 四、最终结果（2026-12-01 深夜 / 12-02 凌晨实测）
+
+把 `plane-id` 从 96 换成 66 之后，全链路跑通：
+
+```
+"bitrateKbps":768~822, "fps":30, "lost":0, "jitterMs":3~7, "decoded":713, "aPkts":>1200
+```
+
+画面正常、旋转方向正确（`videoflip method=3`）、音频包也在流。
+
+### 中间走过的弯路（留着，别重踩）
+
+在平面还没找对之前，画面黑着也照样能刷出一堆"看起来像网络问题"的现场：
+
+```
+#2 decoder stalled 1014 ms (pushed=515 parsed=515 vdecin=515 decoded=295 shown=295)
 #2 video still frozen 4056 ms after PLI -> asking JS to reconnect
 emit #2: {"t":"error","msg":"video sink frozen","code":-7}
 ```
 
-以及 dmesg 里刷屏的 VOP2 欠载：
+那一阶段 `bitrateKbps=22~36`、`fps=3`、`aPkts=0`，很容易被误判成"网关压制/网络太差"
+（当时笔确实挂在 2.4 GHz 平板热点上）。但用 `curl` 单测下载有 900 KB/s、RTT 60 ms、0 丢包，
+带宽完全够。**真正的原因是平面扫不出去，画面黑 → 画面不变 → 码率自然低**，
+因果是反的：不是网络差导致黑屏，是黑屏导致看起来像网络差。
 
-```
-rockchip-vop2 fe040000.vop: [drm:vop2_isr] *ERROR* POST_BUF_EMPTY irq err at vp0
-vop2_isr: 476316 callbacks suppressed
-```
+## 五、待办
 
-`POST_BUF_EMPTY` = 视频平面在 vsync 前没拿到新帧，平面就会闪成黑 —— 这就是「黑屏一直在闪」。
-根因是码流被饿死：`bitrateKbps=22~36`、`fps=3`、`aPkts=0`（音频包一个都没来），
-与 720p「流畅」档应有的 1~2 Mbps 差两个数量级。
-
-**首要怀疑是网络路径**：当时笔连的是平板热点（2.4 GHz / 72 Mbit/s，SSID 为 MatePad Pro 热点，
-外网走平板的移动网络），STUN 映射到的公网地址 `223.104.250.63` 属于移动数据网段。
-换到固定宽带（5 GHz）再测一次才能排除。
-
-## 四、待办
-
-1. 换网络复测，确认码率能否升到 Mbps 量级
-2. 音频：`aPkts=0` 需要确认是网关没发，还是 SDP 里 opus(111) 的接收没起来
-3. 旋转：把 `videoflip`（CPU 全帧旋转）换成硬件平面旋转
-   （RK3566 VOP2 的 `Cluster0/1` 平面在 DRM state 里带 `rotation` 属性，待验证是否支持 rotate-90）
-4. 若网络确认没问题而解码仍停摆：按 `docs/BUGFIX-bug3-bug4-gst.md` 的排查路径复采
-   `pushed/parsed/vdecin/decoded` 四段探针数据
+1. 音频链路复测：包已经在流（`aPkts>1200`），确认能否听见声音
+2. 旋转：`videoflip`（CPU 全帧旋转）实测 720p 30fps 扛得住，先保留；
+   硬件路径（kmssink `plane-properties` / librga）暂未打通：`plane-properties` 设 `rotation` 会报
+   `could not set property`
+3. 上游：已提 issue https://github.com/56dz/PenCG/issues/1
+   （源码级 PR 需要 aarch64 交叉工具链，目前只能二进制补丁，暂不提）
